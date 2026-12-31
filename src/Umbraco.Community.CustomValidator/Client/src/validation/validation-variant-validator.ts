@@ -4,15 +4,31 @@ import { UMB_CONTENT_WORKSPACE_CONTEXT } from '@umbraco-cms/backoffice/content';
 import {
 	UMB_VALIDATION_CONTEXT,
 	UmbDataPathPropertyValueQuery,
+	type UmbValidator,
 } from '@umbraco-cms/backoffice/validation';
 import { UMB_ACTION_EVENT_CONTEXT } from '@umbraco-cms/backoffice/action';
 import { UmbEntityUpdatedEvent } from '@umbraco-cms/backoffice/entity-action';
 import type { UmbVariantId } from '@umbraco-cms/backoffice/variant';
-import { firstValueFrom } from '@umbraco-cms/backoffice/external/rxjs';
+import { filter, firstValueFrom, type Observable } from '@umbraco-cms/backoffice/external/rxjs';
 import { ValidationApiService } from '../apis/validation-api.service.js';
 import { ValidationSeverity, type ValidationMessage } from './types.js';
 
 const ENTITY_UPDATED_DELAY_MS = 300;
+/** Max wait for property structure to resolve before falling back to a guess. */
+const STRUCTURE_RESOLVE_TIMEOUT_MS = 5000;
+
+/** Resolves with `promise`'s value, or `fallback` after `ms`; the timer is always cleared. */
+async function raceWithTimeout<T, F>(promise: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timedOut = new Promise<F>((resolve) => {
+		timer = setTimeout(() => resolve(fallback), ms);
+	});
+	try {
+		return await Promise.race([promise, timedOut]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 /**
  * Self-contained per-variant validator (one per culture+segment combination). Fetches its
@@ -29,14 +45,23 @@ const ENTITY_UPDATED_DELAY_MS = 300;
  *
  * Pattern follows the official Umbraco example:
  * https://github.com/umbraco/Umbraco-CMS/blob/main/src/Umbraco.Web.UI.Client/examples/custom-validation-workspace-context/
+ *
+ * Also implements `UmbValidator` and registers on the validation context, like native
+ * constraints do, so `validate()` runs in the same flow as Save/Publish once everything is
+ * warm. Relying only on the auto-revalidate fired at workspace resolve could leave badges
+ * missing on a cold load or after Save & Publish.
  */
-export class CustomValidationVariantValidator extends UmbControllerBase {
+export class CustomValidationVariantValidator extends UmbControllerBase implements UmbValidator {
 	#validationContext?: typeof UMB_VALIDATION_CONTEXT.TYPE;
 	#contentWorkspace?: typeof UMB_CONTENT_WORKSPACE_CONTEXT.TYPE;
 	#actionEventContext?: typeof UMB_ACTION_EVENT_CONTEXT.TYPE;
 	#apiService: ValidationApiService;
 	#variantId?: UmbVariantId;
 	#isValidating = false;
+	/** A revalidate was requested while one was in flight; re-run when it finishes. */
+	#revalidateQueued = false;
+	/** The in-flight (or latest) revalidate cycle, awaited by `validate()`. */
+	#revalidatePromise?: Promise<void>;
 	/** propertyAlias -> path, for messages this validator currently owns. */
 	#ownPaths = new Map<string, string>();
 	/** Stable message key -> path, for every native message currently applied (see `#messageKey`). */
@@ -53,12 +78,63 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 	 * on a delayed callback.
 	 */
 	#isDestroyed = false;
+	/** Set once the first revalidate cycle has completed; see `validate()`. */
+	#hasCompletedInitialRevalidate = false;
 	/**
 	 * Only the primary validator manages INVARIANT properties (culture is always null, so
 	 * every variant would otherwise race on the same path — see class doc comment).
 	 * Culture-varying properties are unaffected: every validator always owns its own path.
 	 */
 	#isPrimary: boolean;
+
+
+	// #region UmbValidator
+	/** True when the last completed revalidate cycle produced no blocking messages. */
+	get isValid(): boolean {
+		return this.#lastMessages.length === 0;
+	}
+
+	/** The variant this validator is scoped to. The primary validator (which also owns invariant properties) returns `undefined`, meaning it is always included. */
+	getVariantId(): UmbVariantId | undefined {
+		return this.#isPrimary ? undefined : this.#variantId;
+	}
+
+	/**
+	 * Called by Umbraco's native validation as part of Save/Publish.
+	 *
+	 * Only the first call after a document loads runs a real server revalidate (the cold-load
+	 * case). Later calls pass through: the server check reads the persisted document before the
+	 * save, so it would apply stale pre-edit results to the shared message store and wrongly
+	 * block or unblock the publish. Badges refresh via the initial cycle and the post-save
+	 * `UmbEntityUpdatedEvent` listener.
+	 */
+	async validate(): Promise<void> {
+		if (this.#hasCompletedInitialRevalidate) {
+			// Pass-through: only wait for a cycle already in flight.
+			while (this.#isValidating || this.#revalidateQueued) {
+				await this.#revalidatePromise;
+			}
+			return;
+		}
+		void this.#revalidate();
+		// Also wait for any cycle queued behind the in-flight one.
+		while (this.#isValidating || this.#revalidateQueued) {
+			await this.#revalidatePromise;
+		}
+	}
+
+	/** Resets our bookkeeping; the parent context clears the shared message array itself. */
+	reset(): void {
+		this.#ownPaths.clear();
+		this.#appliedKeys.clear();
+		this.#lastMessages = [];
+		// Treated like a fresh load: allow one more real revalidate.
+		this.#hasCompletedInitialRevalidate = false;
+	}
+
+	/** No-op: messages sit at each property's own path, whose native validator handles focus. */
+	focusFirstInvalidElement(): void {}
+	// #endregion
 
 	constructor(
 		host: UmbControllerHost,
@@ -71,8 +147,10 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		this.#apiService = new ValidationApiService(this);
 
 		this.consumeContext(UMB_VALIDATION_CONTEXT, (context) => {
+			this.#validationContext?.removeValidator(this);
 			if (!context) return;
 			this.#validationContext = context;
+			context.addValidator(this);
 		});
 
 		this.consumeContext(UMB_CONTENT_WORKSPACE_CONTEXT, async (workspace) => {
@@ -119,14 +197,29 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		}
 	};
 
-	async #revalidate() {
-		if (this.#isValidating) return;
+	#revalidate(): Promise<void> {
+		if (this.#isValidating) {
+			this.#revalidateQueued = true;
+			return this.#revalidatePromise ?? Promise.resolve();
+		}
 		this.#isValidating = true;
 
-		try {
-			const documentId = this.#contentWorkspace?.getUnique();
-			if (!documentId || !this.#validationContext || !this.#contentWorkspace) return;
+		this.#revalidatePromise = this.#runRevalidateCycle().finally(() => {
+			this.#isValidating = false;
+			// Re-run a request that arrived mid-cycle, which would otherwise be lost.
+			if (this.#revalidateQueued && !this.#isDestroyed) {
+				this.#revalidateQueued = false;
+				void this.#revalidate();
+			}
+		});
+		return this.#revalidatePromise;
+	}
 
+	async #runRevalidateCycle(): Promise<void> {
+		const documentId = this.#contentWorkspace?.getUnique();
+		if (!documentId || !this.#validationContext || !this.#contentWorkspace) return;
+
+		try {
 			const result = await this.#apiService.validateDocument(documentId, this.#variantId?.culture ?? undefined);
 
 			// Bail out if this validator was torn down (document/workspace switch) while the
@@ -149,7 +242,8 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		} catch (error) {
 			console.error('Validation failed for variant:', error);
 		} finally {
-			this.#isValidating = false;
+			// A failed attempt still counts as the cold-load attempt; see `validate()`.
+			this.#hasCompletedInitialRevalidate = true;
 		}
 	}
 
@@ -160,6 +254,12 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 			this.#clearAllOwnedAndWatched();
 			return;
 		}
+
+		// Umbraco's hints manager resolves each message's container against
+		// `structure.contentTypeMergedContainers` when messages change, and silently fails
+		// (without retrying) if it is still empty after a document load. Wait for it first.
+		await this.#waitForMergedContainers();
+		if (this.#isDestroyed) return;
 
 		// Resolve each message's target aliases (own + related) once, reused across the passes below.
 		const messageTargets = messages.map((msg) => ({ msg, targets: this.#targetAliases(msg) }));
@@ -205,6 +305,15 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		}
 		this.#watchedAliases.clear();
 
+		this.#diffAndApply(required);
+		this.#rebuildOwnPaths(required);
+		this.#setupWatchers(messageTargets, managedAliasSet, resolvedByAlias);
+	}
+
+	/** Removes messages no longer required and adds the new ones, as a single native change batch. */
+	#diffAndApply(required: Map<string, { alias: string; path: string; body: string }>) {
+		if (!this.#validationContext) return;
+
 		// Remove only messages no longer required (the actual delta).
 		const staleKeys = [...this.#appliedKeys.keys()].filter((key) => !required.has(key));
 		if (staleKeys.length > 0) {
@@ -232,15 +341,23 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		} finally {
 			this.#validationContext.messages.finishChange();
 		}
+	}
 
-		// Rebuild #ownPaths (alias -> path, for the live-edit watcher system) from `required`.
+	/** Rebuilds #ownPaths (alias -> path, for the live-edit watcher system) from `required`. */
+	#rebuildOwnPaths(required: Map<string, { alias: string; path: string; body: string }>) {
 		this.#ownPaths.clear();
 		for (const { alias, path } of required.values()) {
 			if (!this.#ownPaths.has(alias)) {
 				this.#ownPaths.set(alias, path);
 			}
 		}
+	}
 
+	#setupWatchers(
+		messageTargets: { msg: ValidationMessage; targets: string[] }[],
+		managedAliasSet: Set<string>,
+		resolvedByAlias: Map<string, { path: string; variesByCulture: boolean }>
+	) {
 		// For every alias that's a target alongside one this instance owns, work out which
 		// owned paths should clear when that alias's value changes ("watchAliasToOwnedSiblings").
 		// The watched alias itself needn't be owned by this instance — e.g. a related
@@ -275,7 +392,7 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 	 * instead of a fresh random one every time - see the detailed comment in `#applyMessages`.
 	 */
 	#messageKey(alias: string, msg: ValidationMessage): string {
-		return `cv::${alias}::${msg.severity}::${msg.message}`;
+		return `cv::${this.#variantId?.culture ?? 'invariant'}::${alias}::${msg.severity}::${msg.message}`;
 	}
 
 	/** All property aliases a message's inline badge should be applied to: its own alias plus any related aliases. */
@@ -312,19 +429,43 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		if (cached !== undefined) return cached;
 
 		const obs = await workspace.structure.propertyStructureByAlias(propertyAlias);
-		const propType = await firstValueFrom(obs, { defaultValue: undefined });
+		const propType = await this.#waitForResolvedPropertyType(obs);
 
 		if (propType === undefined) {
-			// Structure not resolvable yet (e.g. still loading right after opening the
-			// document) — don't cache a guess, since a wrong "varies by culture" guess would
-			// permanently break the live-edit watcher for an invariant property. Return the
-			// uncached fallback; a later cycle resolves and caches the real value.
+			// Unresolvable within the timeout (e.g. a typo'd or unrelated alias). Don't cache a
+			// guess: a wrong "varies by culture" value would orphan the message/badge.
+			console.warn(
+				`CustomValidator: could not resolve property structure for '${propertyAlias}' within ${STRUCTURE_RESOLVE_TIMEOUT_MS}ms; assuming variesByCulture=true. If this alias is invariant, its inline badge may not appear until a later revalidate.`,
+			);
 			return true;
 		}
 
 		const variesByCulture = propType.variesByCulture ?? false;
 		this.#variesByCultureCache.set(propertyAlias, variesByCulture);
 		return variesByCulture;
+	}
+
+	/** Waits (up to `STRUCTURE_RESOLVE_TIMEOUT_MS`) for the first defined emission; structure is briefly unresolved after a document load. */
+	#waitForResolvedPropertyType<T>(obs: Observable<T | undefined>): Promise<T | undefined> {
+		return raceWithTimeout(
+			firstValueFrom(obs.pipe(filter((value): value is T => value !== undefined))),
+			STRUCTURE_RESOLVE_TIMEOUT_MS,
+			undefined,
+		);
+	}
+
+	/** Waits (up to `STRUCTURE_RESOLVE_TIMEOUT_MS`) for at least one merged container; empty means the structure cache was just cleared. */
+	async #waitForMergedContainers(): Promise<void> {
+		const workspace = this.#contentWorkspace;
+		if (!workspace) return;
+
+		await raceWithTimeout(
+			firstValueFrom(
+				workspace.structure.contentTypeMergedContainers.pipe(filter((containers) => containers.length > 0)),
+			),
+			STRUCTURE_RESOLVE_TIMEOUT_MS,
+			undefined,
+		);
 	}
 
 	/**
@@ -397,6 +538,8 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 				this.#onEntityUpdated
 			);
 		}
+		// Stop Save/Publish calling our validate().
+		this.#validationContext?.removeValidator(this);
 		// Remove any owned messages and watchers before teardown. Watcher controllers are
 		// also auto-cleaned on host disconnect, but removed explicitly here for clarity.
 		this.#clearAllOwnedAndWatched();
@@ -466,7 +609,7 @@ export class CustomValidationVariantValidator extends UmbControllerBase {
 		}
 	}
 
-	/** Removes every `#appliedKeys` entry pointing at `path` (used when a path is cleared as a whole). */
+	/** Removes every `#appliedKeys` entry for `path`. */
 	#forgetAppliedKeysAtPath(path: string) {
 		for (const [key, keyPath] of this.#appliedKeys) {
 			if (keyPath === path) {
