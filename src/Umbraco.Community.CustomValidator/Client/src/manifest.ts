@@ -1,6 +1,7 @@
 import { UMB_WORKSPACE_CONDITION_ALIAS } from "@umbraco-cms/backoffice/workspace";
 import { UMB_DOCUMENT_ENTITY_TYPE } from "@umbraco-cms/backoffice/document";
 import { umbExtensionsRegistry } from "@umbraco-cms/backoffice/extension-registry";
+import { sequencedSaveAndPublishManifest } from "./actions/sequenced-save-and-publish.js";
 
 export const manifests = [
     {
@@ -33,6 +34,7 @@ export const manifests = [
             }
         ],
     },
+    sequencedSaveAndPublishManifest,
     {
         type: "entitySign",
         kind: "icon",

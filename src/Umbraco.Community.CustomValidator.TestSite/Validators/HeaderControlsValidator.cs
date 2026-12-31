@@ -1,5 +1,5 @@
 ﻿using Umbraco.Cms.Web.Common.PublishedModels;
-using Umbraco.Community.CustomValidator.Enums;
+using Umbraco.Community.CustomValidator.Extensions;
 using Umbraco.Community.CustomValidator.Models;
 using Umbraco.Community.CustomValidator.Validation;
 
@@ -11,13 +11,13 @@ public class HeaderControlsValidator : BaseDocumentValidator<IHeaderControls>
     {
         var messages = new List<ValidationMessage>();
 
-        if (string.IsNullOrWhiteSpace(content.Subtitle))
+        // Error on Title with a co-badge on Subtitle (related property).
+        if (!string.IsNullOrWhiteSpace(content.Title) && string.IsNullOrWhiteSpace(content.Subtitle))
         {
-            messages.Add(new ValidationMessage
-            {
-                Message = "Subtitle empty",
-                Severity = ValidationSeverity.Error
-            });
+            messages.AddError<IHeaderControls>(
+                "A subtitle is required when a title is set.",
+                x => x.Title,
+                relatedProperties: x => x.Subtitle);
         }
 
         return Task.FromResult<IEnumerable<ValidationMessage>>(messages);
