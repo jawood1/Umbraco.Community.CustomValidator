@@ -12,21 +12,11 @@ public class HomePageValidator() : BaseDocumentValidator<Home>
     {
         var messages = new List<ValidationMessage>();
 
-       if (!string.IsNullOrWhiteSpace(content.Title) && content.Title.Length < 10)
+        if (!string.IsNullOrWhiteSpace(content.Title) && content.Title.Length < 10)
         {
             messages.Add(new ValidationMessage
             {
                 Message = $"Title: is too short ({content.Title.Length} characters) minimum length 10 characters.",
-                Severity = ValidationSeverity.Error,
-                PropertyAlias = "title"
-            });
-        }
-
-        if(!string.IsNullOrWhiteSpace(content.Title) && content.Title.Contains("z"))
-        {
-            messages.Add(new ValidationMessage
-            {
-                Message = $"ANOTHER ERROR",
                 Severity = ValidationSeverity.Error,
                 PropertyAlias = "title"
             });
@@ -49,16 +39,6 @@ public class HomePageValidator() : BaseDocumentValidator<Home>
                 Message = "Meta description is recommended for SEO.",
                 Severity = ValidationSeverity.Warning,
                 PropertyAlias = "metaDescription",
-            });
-        }
-
-        if(content.ContentRows?.Count > 1)
-        {
-             messages.Add(new ValidationMessage
-            {
-                Message = $"More than 1 content row",
-                Severity = ValidationSeverity.Error,
-                PropertyAlias = "contentRows",
             });
         }
 

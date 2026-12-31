@@ -11,15 +11,11 @@ public class HeaderControlsValidator : BaseDocumentValidator<IHeaderControls>
     {
         var messages = new List<ValidationMessage>();
 
-        if (string.IsNullOrWhiteSpace(content.Subtitle))
-        {
-            messages.AddWarning<HeaderControls>("Subtitle empty", x => x.Subtitle);
-        }
-
-        if (string.IsNullOrWhiteSpace(content.Subtitle) && !string.IsNullOrWhiteSpace(content.Title))
+        // Error on Title with a co-badge on Subtitle (related property).
+        if (!string.IsNullOrWhiteSpace(content.Title) && string.IsNullOrWhiteSpace(content.Subtitle))
         {
             messages.AddError<IHeaderControls>(
-                "Title requires a Subtitle to also be set",
+                "A subtitle is required when a title is set.",
                 x => x.Title,
                 relatedProperties: x => x.Subtitle);
         }
