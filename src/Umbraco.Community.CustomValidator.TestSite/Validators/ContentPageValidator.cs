@@ -12,32 +12,25 @@ public class ContentPageValidator() : BaseDocumentValidator<Content>
     {
         var messages = new List<ValidationMessage>();
 
+        // Error: blocks publishing.
         if (string.IsNullOrWhiteSpace(content.Title))
         {
             messages.Add(new ValidationMessage
             {
-                Message = "Title cannot be empty",
-                Severity = ValidationSeverity.Warning,
+                Message = "Title cannot be empty.",
+                Severity = ValidationSeverity.Error,
                 PropertyAlias = "title"
             });
         }
 
-        if (content.Title?.Length < 3)
+        // Warning on a block list property.
+        if (content.ContentRows is null || content.ContentRows.Count == 0)
         {
             messages.Add(new ValidationMessage
             {
-                Message = "Title can't be short",
-                Severity = ValidationSeverity.Warning
-            });
-        }
-
-        if(content.ContentRows?.Count > 1)
-        {
-             messages.Add(new ValidationMessage
-            {
-                Message = $"More than 1 content row",
-                Severity = ValidationSeverity.Error,
-                PropertyAlias = "contentRows",
+                Message = "Add at least one content row.",
+                Severity = ValidationSeverity.Warning,
+                PropertyAlias = "contentRows"
             });
         }
 
